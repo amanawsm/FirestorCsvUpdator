@@ -1,105 +1,79 @@
-import pyrebase
+"""Firebase Admin & Firestore connection helpers.
+
+Credentials are resolved from environment variables or a local service account
+JSON file—never hardcoded in source control.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
 import firebase_admin
-import google.cloud
+from dotenv import load_dotenv
+from firebase_admin import credentials, firestore
 
-db = None
-user = None
+logger = logging.getLogger(__name__)
 
-# a method to make the connection to firebase and set a user + db object
-def db_connect():
-    config = {
-        'apiKey': "AIzaSyCC1-jL3YJMaz3gROmtRk75ohr1H2WFErM",
-        'authDomain': "test-241002.firebaseapp.com",
-        'databaseURL': "https://test-241002.firebaseio.com",
-        'projectId': "test-241002",
-        'storageBucket': "test-241002.appspot.com",
-        "serviceAccount": "serviceCredentials.json"
-    }
-
-    # test-241002-0609914a6747
-
-    # tell python to use globals
-    global user
-    global db
-
-    # make the db connection
-    firebase = pyrebase.initialize_app(config)
-
-    # get our auth object
-    auth = firebase.auth()
-
-    # authenticate a user
-    user = auth.sign_in_with_email_and_password("yolokerridge@gmail.com", "savethewhales")
-
-    # get a reference to db services
-    db = firebase.database()
+DEFAULT_CREDENTIALS_FILE = "serviceCredentials.json"
 
 
-    return db
+def resolve_credentials_path(
+    credentials_path: str | Path | None = None,
+) -> Path:
+    """Resolve and validate the path to the Firebase service account JSON file.
+
+    Resolution order:
+    1. Explicit ``credentials_path`` argument
+    2. ``FIREBASE_CREDENTIALS_PATH`` environment variable
+    3. ``GOOGLE_APPLICATION_CREDENTIALS`` environment variable
+    4. ``./serviceCredentials.json`` in the current working directory
+    """
+    load_dotenv()
+
+    candidate = (
+        credentials_path
+        or os.getenv("FIREBASE_CREDENTIALS_PATH")
+        or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+        or DEFAULT_CREDENTIALS_FILE
+    )
+    resolved = Path(candidate).expanduser().resolve()
+
+    if not resolved.is_file():
+        raise FileNotFoundError(
+            f"Firebase service account file not found at '{resolved}'. "
+            "Set GOOGLE_APPLICATION_CREDENTIALS or FIREBASE_CREDENTIALS_PATH "
+            "in your environment or .env file."
+        )
+
+    return resolved
 
 
-# method to read data from our db
-def db_read():
+def get_firestore_client(
+    credentials_path: str | Path | None = None,
+    project_id: str | None = None,
+):
+    """Initialize Firebase Admin (if needed) and return a Firestore client."""
+    if not firebase_admin._apps:
+        resolved_path = resolve_credentials_path(credentials_path)
+        cred = credentials.Certificate(str(resolved_path))
 
-    all_agents = db.child("agents").get(user['idToken']).val()
+        effective_project_id = project_id or os.getenv("FIREBASE_PROJECT_ID")
+        options = {"projectId": effective_project_id} if effective_project_id else None
 
-    lana_data = db.child("agents").child("Lana").get(user['idToken']).val()
+        firebase_admin.initialize_app(cred, options=options)
+        logger.info("Initialized Firebase Admin SDK using credentials at %s", resolved_path)
 
-    print(all_agents)
-    print(lana_data)
-
-
-# method to create some mock data
-def db_create():
-    # create data
-    lana = {"name": "Lana Kane", "agency": "Figgis Agency"}
-    archer = {"name": "Stirling Archer", "agency": "Figgis Agency"}
-
-    # push update
-    db.child("agents").child("Lana").set(lana, user['idToken'])
-    db.child("agents").child("Archer").set(archer, user['idToken'])
+    return firestore.client()
 
 
-
-def main():
-  db_connect()
-  db_create()
-  db_read()
-  
-if __name__== "__main__":
-  main()
+def main() -> None:
+    """Verify that Firestore credentials are valid and a client can be created."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    client = get_firestore_client()
+    logger.info("Connected to Firestore project: %s", client.project)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-# <!-- The core Firebase JS SDK is always required and must be listed first -->
-# <script src="https://www.gstatic.com/firebasejs/6.0.2/firebase-app.js"></script>
-
-# <!-- TODO: Add SDKs for Firebase products that you want to use
-#      https://firebase.google.com/docs/web/setup#config-web-app -->
-
-# <script>
-#   // Your web app's Firebase configuration
-#   var firebaseConfig = {
-#     apiKey: "AIzaSyCC1-jL3YJMaz3gROmtRk75ohr1H2WFErM",
-#     authDomain: "test-241002.firebaseapp.com",
-#     databaseURL: "https://test-241002.firebaseio.com",
-#     projectId: "test-241002",
-#     storageBucket: "test-241002.appspot.com",
-#     messagingSenderId: "767423857707",
-#     appId: "1:767423857707:web:e19a076bb90beb62"
-#   };
-#   // Initialize Firebase
-#   firebase.initializeApp(firebaseConfig);
-# </script>
+if __name__ == "__main__":
+    main()

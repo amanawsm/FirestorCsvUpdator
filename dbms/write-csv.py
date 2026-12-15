@@ -1,127 +1,230 @@
+"""Batch-upload CSV records into a Google Cloud Firestore collection."""
+
+from __future__ import annotations
+
+import argparse
 import csv
-from datetime import datetime
-import firebase_admin
-import google.cloud
-from firebase_admin import credentials, firestore
+import logging
+from collections.abc import Iterator, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, TypeVar
 
-cred = credentials.Certificate("serviceCredentials.json")
-firebase_admin.initialize_app(cred)
+try:
+    from dbms.connection import get_firestore_client
+except ImportError:  # Allow running directly as `python dbms/write-csv.py`
+    from connection import get_firestore_client
 
-# db instance
-store = firestore.client()
+logger = logging.getLogger(__name__)
 
-# csv path and name of firestore collection to create
-# file_path = "data-subsets/business-owners-subset-utf-8.csv"
-# collection_name = "business-owners"
+T = TypeVar("T")
 
-file_path = "data-subsets/business-licences-subset-utf-8.csv"
-collection_name = "business-licences"
+DEFAULT_CSV_PATH = "data-subsets/business-licences-subset-utf-8.csv"
+DEFAULT_COLLECTION = "business-licences"
+MAX_FIRESTORE_BATCH_SIZE = 500
+DEFAULT_BATCH_SIZE = 499
 
-name_fields = [u'OWNER_FIRST_NAME', u'OWNER_MIDDLE_INITIAL', u'OWNER_LAST_NAME']
-address_fields = [u'CITY', u'STATE', u'ZIP_CODE', u'ADDRESS']
-
-
-# basically a method to stop the whole csv from being loaded into memory
-# and to batch transactions together
-def batch_data(iterable, n=1):
-    l = len(iterable)
-    for ndx in range(0, l, n):
-        yield iterable[ndx:min(ndx + n, l)]
+NAME_FIELDS = frozenset({"OWNER_FIRST_NAME", "OWNER_MIDDLE_INITIAL", "OWNER_LAST_NAME"})
+ADDRESS_FIELDS = frozenset({"CITY", "STATE", "ZIP_CODE", "ADDRESS"})
+DEFAULT_ID_FIELDS = {
+    "business-owners": "ACCOUNT_NUMBER",
+    "business-licences": "ID",
+}
 
 
-# this method has try/catch code for attempting to parse values
-def attemptParse(item):
-    # --------------- DATES ---------------
-    # 2000-12-18T00:00:00 // expected date/time format
-    # if it is 19 chars long and capital 'T' is 11th char
-    if len(item) == 19 and item[10] == 'T':
+def batch_iterable(iterable: Sequence[T], batch_size: int = DEFAULT_BATCH_SIZE) -> Iterator[Sequence[T]]:
+    """Yield slices of ``iterable`` up to ``batch_size`` items (max 500 for Firestore)."""
+    if not 1 <= batch_size <= MAX_FIRESTORE_BATCH_SIZE:
+        raise ValueError(
+            f"batch_size must be between 1 and {MAX_FIRESTORE_BATCH_SIZE}, got {batch_size}"
+        )
+
+    total = len(iterable)
+    for start in range(0, total, batch_size):
+        yield iterable[start : min(start + batch_size, total)]
+
+
+def normalize_header(header: str) -> str:
+    """Normalize a CSV column header to UPPER_SNAKE_CASE."""
+    return header.strip().upper().replace(" ", "_")
+
+
+def parse_value(item: str) -> Any:
+    """Parse known string formats (e.g. ISO-8601 timestamps) into native Python types."""
+    if len(item) == 19 and item[10] == "T":
         try:
-            # a strftime safe char
-            temp = item.replace('T', ' ')
-            # format string to date obj
-            item = datetime.strptime(temp, '%Y-%m-%d %H:%M:%S')
-        except:
-            print(f'ERROR: could not parse: {item}')
-            pass
-    
-
+            return datetime.strptime(item, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            logger.warning("Could not parse timestamp value %r; keeping as string", item)
     return item
 
 
-# data to return
-data = []
-# our list of csv coulmn headers to be extracted
-headers = []
+def row_to_document(
+    headers: Sequence[str],
+    row: Sequence[str],
+    name_fields: frozenset[str] = NAME_FIELDS,
+    address_fields: frozenset[str] = ADDRESS_FIELDS,
+) -> dict[str, Any]:
+    """Transform a single CSV row into a structured Firestore document dictionary."""
+    doc: dict[str, Any] = {}
 
-with open(file_path) as csv_file:
-    csv_reader = csv.reader(csv_file, delimiter=',')
-    line_count = 0
-    for row in csv_reader:
-        # extract the line headers
-        if line_count == 0:
-            for header in row:
-                # uppercase for consistency
-                header = header.upper()
-                # remove spaces, add underscores
-                header = header.replace(' ', '_')
-                headers.append(header)
-            line_count += 1
+    for idx, raw_value in enumerate(row):
+        if idx >= len(headers) or raw_value == "":
+            continue
+
+        field_name = headers[idx]
+        value = parse_value(raw_value)
+
+        if field_name in name_fields:
+            doc.setdefault("OWNER_FULL_NAME", {})[field_name] = value
+        elif field_name in address_fields:
+            doc.setdefault("BUSINESS_ADDRESS", {})[field_name] = value
         else:
-            obj = {}
-            for idx, item in enumerate(row):
-                # apply any transformations to `item` here
+            doc[field_name] = value
 
-                # dont write the object if null, NoSQL benefits
-                if item != "":
-                    # attempt to parse object to other types
-                    item = attemptParse(item)
-
-                    # headers[idx] gives us the header for the current cell
-                    # e.g. 'DATE_ISSUED'
-
-                    # if our header is a name field, add to sub collection
-                    if headers[idx] in name_fields:
-                        # if we don't have an entry for it yet
-                        if 'OWNER_FULL_NAME' not in obj.keys():
-                            obj['OWNER_FULL_NAME'] = {}
-                        # save to json under full name dict entry
-                        obj['OWNER_FULL_NAME'][headers[idx]] = item
-                    elif headers[idx] in address_fields:
-                        # if we don't have an entry for it yet
-                        if 'BUSINESS_ADDRESS' not in obj.keys():
-                            obj['BUSINESS_ADDRESS'] = {}
-                        # save to json under full name dict entry
-                        obj['BUSINESS_ADDRESS'][headers[idx]] = item
-                    else:
-                        # save item to json
-                        obj[headers[idx]] = item
-                    
+    return doc
 
 
-            data.append(obj)
-            line_count += 1
-    print(f'Processed {line_count} lines')
+def load_csv_documents(file_path: str | Path) -> list[dict[str, Any]]:
+    """Read a UTF-8 CSV file and convert each row into a Firestore document dict."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"CSV file not found: {path}")
+
+    documents: list[dict[str, Any]] = []
+    headers: list[str] = []
+
+    with path.open(mode="r", encoding="utf-8", newline="") as csv_file:
+        csv_reader = csv.reader(csv_file, delimiter=",")
+        for line_number, row in enumerate(csv_reader):
+            if line_number == 0:
+                headers = [normalize_header(h) for h in row]
+            else:
+                documents.append(row_to_document(headers, row))
+
+    logger.info("Processed %d data rows from %s", len(documents), path)
+    return documents
 
 
-# loop through and write data to firestore
-# a batch is a set of transactions that have been grouped together
-# 500 transactions per batch is firestore limit
-for batched_data in batch_data(data, 499):
-    batch = store.batch()
-    for data_item in batched_data:
+def resolve_document_id(
+    document: dict[str, Any],
+    collection_name: str,
+    id_field: str | None = None,
+) -> str | None:
+    """Determine the Firestore document ID for a record, or None for auto-ID."""
+    effective_field = id_field if id_field is not None else DEFAULT_ID_FIELDS.get(collection_name)
+    if effective_field is None:
+        return None
 
-        # store entries under their own UID
-        if collection_name == 'business-owners':
-            key = data_item['ACCOUNT_NUMBER']
-        elif collection_name == 'business-licences':
-            key = data_item['ID']
+    raw_id = document.get(effective_field)
+    if raw_id is None or str(raw_id).strip() == "":
+        raise ValueError(
+            f"Missing or empty document ID field '{effective_field}' for collection '{collection_name}'"
+        )
+    return str(raw_id)
 
-        # grab our document reference object
-        # create a new document with `key` as UID
-        doc_ref = store.collection(collection_name).document(key)
 
-        # fill our batch store with `set` transactions
-        batch.set(doc_ref, data_item)
-    batch.commit()
+def upload_documents(
+    store: Any,
+    documents: Sequence[dict[str, Any]],
+    collection_name: str,
+    id_field: str | None = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    dry_run: bool = False,
+) -> int:
+    """Write documents to Firestore in batches and return the total count written."""
+    written = 0
+    collection_ref = store.collection(collection_name)
 
-print('Done')
+    for chunk in batch_iterable(documents, batch_size=batch_size):
+        if dry_run:
+            for item in chunk:
+                resolve_document_id(item, collection_name, id_field=id_field)
+            written += len(chunk)
+            continue
+
+        batch = store.batch()
+        for item in chunk:
+            doc_id = resolve_document_id(item, collection_name, id_field=id_field)
+            doc_ref = collection_ref.document(doc_id) if doc_id else collection_ref.document()
+            batch.set(doc_ref, item)
+        batch.commit()
+        written += len(chunk)
+
+    logger.info(
+        "%s %d documents into collection '%s'",
+        "Validated (dry-run)" if dry_run else "Uploaded",
+        written,
+        collection_name,
+    )
+    return written
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Upload a CSV file to a Google Cloud Firestore collection in batches."
+    )
+    parser.add_argument(
+        "--csv",
+        default=DEFAULT_CSV_PATH,
+        help=f"Path to the input CSV file (default: {DEFAULT_CSV_PATH})",
+    )
+    parser.add_argument(
+        "--collection",
+        default=DEFAULT_COLLECTION,
+        help=f"Target Firestore collection name (default: {DEFAULT_COLLECTION})",
+    )
+    parser.add_argument(
+        "--id-field",
+        default=None,
+        help="CSV column (UPPER_SNAKE_CASE) to use as the Firestore document ID",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help=f"Documents per Firestore batch commit, 1-500 (default: {DEFAULT_BATCH_SIZE})",
+    )
+    parser.add_argument(
+        "--credentials",
+        default=None,
+        help="Optional path to Firebase service account JSON file",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Parse and validate CSV records without writing to Firestore",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """CLI entry point."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    args = parse_args(argv)
+    documents = load_csv_documents(args.csv)
+
+    if args.dry_run:
+        # Validate document IDs locally without requiring live Firestore credentials
+        for doc in documents:
+            resolve_document_id(doc, args.collection, id_field=args.id_field)
+        logger.info(
+            "Dry-run succeeded: %d documents ready for collection '%s'",
+            len(documents),
+            args.collection,
+        )
+        return
+
+    store = get_firestore_client(credentials_path=args.credentials)
+    upload_documents(
+        store,
+        documents,
+        collection_name=args.collection,
+        id_field=args.id_field,
+        batch_size=args.batch_size,
+    )
+
+
+if __name__ == "__main__":
+    main()
